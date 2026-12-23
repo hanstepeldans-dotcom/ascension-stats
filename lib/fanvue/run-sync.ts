@@ -37,7 +37,7 @@ import {
 
 const CENTS_TO_DOLLARS  = 1 / 100;
 const PAGE_SIZE         = 50;   // creators list
-const EARNINGS_PAGE_SIZE = 20;  // earnings pagination (smaller = lighter per request)
+const EARNINGS_PAGE_SIZE = 50;  // API max — fewer requests against the 200/min limit
 
 // Small courtesy pauses — the limiter is the primary rate-control mechanism
 const DELAY_BETWEEN_PAGES_MS  = 100;  // between cursor pages within one creator+chunk
@@ -50,6 +50,8 @@ const LIMITER_MIN     = 1;  // floor
 
 const SYNC_DAYS  = 33;
 const CHUNK_DAYS = 7;
+/** Days covered by the frequent "recent" sync (today + 2 previous days). */
+const RECENT_DAYS = 3;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -262,6 +264,9 @@ export interface RunFanvueRebuildResult extends RunFanvueSyncResult {
 
 // ─── runFanvueSync ────────────────────────────────────────────────────────────
 
+/** "recent" = the last RECENT_DAYS local days; cheap enough to run every 5 minutes. */
+export type FanvueSyncPeriod = FanvuePeriod | "recent";
+
 /**
  * Sync Fanvue for the given period.  All creators start concurrently; every
  * HTTP request is gated through the global adaptive limiter.
@@ -269,9 +274,10 @@ export interface RunFanvueRebuildResult extends RunFanvueSyncResult {
 export async function runFanvueSync(
   userId: string,
   accessToken: string,
-  period: FanvuePeriod
+  period: FanvueSyncPeriod
 ): Promise<RunFanvueSyncResult> {
-  const range = getFanvuePeriodRange(period);
+  const range =
+    period === "recent" ? getFanvueLastNDaysRange(RECENT_DAYS) : getFanvuePeriodRange(period);
   const limiter = new AdaptiveLimiter({ initial: LIMITER_INITIAL, max: LIMITER_MAX, min: LIMITER_MIN });
 
   // Fetch full creators list (counts toward limiter)

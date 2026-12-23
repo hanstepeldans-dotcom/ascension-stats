@@ -14,7 +14,7 @@ export async function GET() {
   const fanvue = getFanvueSyncStatus();
   return NextResponse.json({
     now: new Date().toISOString(),
-    version: "2026-09-20-health",
+    version: "2026-12-23-ratelimit",
     infloww: {
       configured: infloww.configured,
       running: infloww.running,
@@ -42,6 +42,8 @@ export async function GET() {
       lastOk: fanvue.lastOk,
       lastError: fanvue.lastError,
       connectionsSynced: fanvue.connectionsSynced,
+      creatorsFailed: fanvue.creatorsFailed,
+      lastPeriod: fanvue.lastPeriod,
       intervalMs: fanvue.intervalMs,
     },
   });

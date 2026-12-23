@@ -124,6 +124,36 @@ const RETRY_DELAYS_MS = [2_000, 5_000, 10_000];
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/**
+ * Fanvue allows 200 requests/minute per account. Space request starts so we stay
+ * under it (~160/min), leaving headroom for anything else using the same account.
+ */
+const MIN_REQUEST_GAP_MS = 375;
+/** Fallback pause after a 429 that carries no reset header. */
+const DEFAULT_RATE_LIMIT_PAUSE_MS = 10_000;
+
+let nextRequestAt = 0;
+
+async function waitForRequestSlot(): Promise<void> {
+  // Loop: a 429 on another request may push the next slot back while we sleep.
+  for (;;) {
+    const wait = nextRequestAt - Date.now();
+    if (wait <= 0) break;
+    await sleep(wait);
+  }
+  nextRequestAt = Date.now() + MIN_REQUEST_GAP_MS;
+}
+
+/** After a 429, hold every request until the rate-limit window resets. */
+function pauseForRateLimit(headers: Headers): void {
+  const seconds = Number(headers.get("retry-after") ?? headers.get("ratelimit-reset"));
+  const pauseMs =
+    Number.isFinite(seconds) && seconds > 0
+      ? Math.min(seconds, 60) * 1000
+      : DEFAULT_RATE_LIMIT_PAUSE_MS;
+  nextRequestAt = Math.max(nextRequestAt, Date.now() + pauseMs);
+}
+
 export interface FanvueFetchOptions {
   /**
    * Called immediately when a retryable status (429/502/503/504) is first detected,
@@ -149,7 +179,13 @@ export async function fanvueFetch<T = unknown>(
 
   for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     try {
-      const res = await fetch(url, { method: "GET", headers });
+      await waitForRequestSlot();
+      const res = await fetch(url, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (res.status === 429) pauseForRateLimit(res.headers);
 
       // Transient server error — signal limiter and retry if attempts remain
       if (RETRYABLE_STATUSES.has(res.status) && attempt < RETRY_DELAYS_MS.length) {
@@ -184,7 +220,7 @@ export async function fanvueFetch<T = unknown>(
         });
       }
 
-      return res.json() as Promise<T>;
+      return (await res.json()) as T;
 
     } catch (err) {
       // Re-throw non-retryable errors immediately (FanvueApiError, insufficient scopes, etc.)

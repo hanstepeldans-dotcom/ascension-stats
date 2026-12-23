@@ -2,7 +2,7 @@
  * Fanvue background sync scheduler.
  *
  * Mirrors the Infloww scheduler: every FANVUE_SYNC_INTERVAL_MS (default 5 min)
- * it runs runFanvueSync(period="month") for each CONNECTED Fanvue provider
+ * it syncs the last few days — and once a day the whole month — for each Fanvue provider
  * connection, so the dashboard stays current without anyone clicking "Sync".
  *
  * Notes:
@@ -31,8 +31,11 @@ function isAuthError(msg: string): boolean {
   );
 }
 const MIN_INTERVAL_MS = 60 * 1000;
-// "month" covers today + this week + this month in one pull.
-const SYNC_PERIOD = "month" as const;
+// The whole month takes hundreds of requests, which does not fit Fanvue's 200/min
+// limit every 5 minutes. So normal runs only pull recent days, and a full month
+// pull runs once a day to pick up anything missed during an outage.
+const FULL_SYNC_EVERY_MS = 24 * 60 * 60 * 1000;
+const FULL_SYNC_RETRY_MS = 60 * 60 * 1000;
 
 export type FanvueSyncStatus = {
   running: boolean;
@@ -41,6 +44,9 @@ export type FanvueSyncStatus = {
   lastOk: boolean | null;
   lastError: string | null;
   connectionsSynced: number;
+  /** Creators whose fetch failed in the last run — their numbers are stale. */
+  creatorsFailed: number;
+  lastPeriod: "recent" | "month" | null;
   runCount: number;
   intervalMs: number;
 };
@@ -48,6 +54,7 @@ export type FanvueSyncStatus = {
 const g = globalThis as unknown as {
   __fanvueScheduler?: {
     timer: ReturnType<typeof setInterval> | null;
+    nextFullSyncAt: number;
     status: FanvueSyncStatus;
   };
 };
@@ -62,6 +69,7 @@ function state() {
   if (!g.__fanvueScheduler) {
     g.__fanvueScheduler = {
       timer: null,
+      nextFullSyncAt: 0,
       status: {
         running: false,
         lastStartedAt: null,
@@ -69,6 +77,8 @@ function state() {
         lastOk: null,
         lastError: null,
         connectionsSynced: 0,
+        creatorsFailed: 0,
+        lastPeriod: null,
         runCount: 0,
         intervalMs: getIntervalMs(),
       },
@@ -89,7 +99,7 @@ export async function runFanvueSyncNow(): Promise<RunFanvueSyncResult[] | null> 
   const s = state();
   // Stuck-run guard: take over a run that's been "running" too long (it hung),
   // rather than skipping every future run forever.
-  const MAX_RUN_MS = 15 * 60 * 1000;
+  const MAX_RUN_MS = 30 * 60 * 1000;
   if (s.status.running) {
     const started = s.status.lastStartedAt ? Date.parse(s.status.lastStartedAt) : 0;
     if (started && Date.now() - started < MAX_RUN_MS) return null;
@@ -99,6 +109,10 @@ export async function runFanvueSyncNow(): Promise<RunFanvueSyncResult[] | null> 
   s.status.running = true;
   s.status.lastStartedAt = new Date().toISOString();
   s.status.lastError = null;
+  // First run after boot is always "recent" so today's numbers are right quickly.
+  const period = s.status.runCount > 0 && Date.now() >= s.nextFullSyncAt ? "month" : "recent";
+  s.status.lastPeriod = period;
+  let creatorsFailed = 0;
   try {
     // Retry ANY connection that still has a refresh token — including ones left in
     // ERROR by a transient failure. A refresh token means we can recover on our own,
@@ -115,8 +129,14 @@ export async function runFanvueSyncNow(): Promise<RunFanvueSyncResult[] | null> 
         // Fanvue tokens expire after ~1h — always refresh before syncing.
         // getFreshFanvueAccessToken sets status back to CONNECTED on success.
         const accessToken = await getFreshFanvueAccessToken(conn.id);
-        results.push(await runFanvueSync(conn.userId, accessToken, SYNC_PERIOD));
+        const result = await runFanvueSync(conn.userId, accessToken, period);
+        results.push(result);
         synced++;
+        if (result.creatorsFailedToFetch > 0) {
+          // Failed creators keep their old rows, so the totals are too low: report it.
+          creatorsFailed += result.creatorsFailedToFetch;
+          s.status.lastError = `${result.creatorsFailedToFetch} of ${result.creatorsUpserted} creators failed to sync`;
+        }
       } catch (err) {
         s.status.lastError = err instanceof Error ? err.message : String(err);
         console.error(`[fanvue-scheduler] sync failed for user ${conn.userId}:`, s.status.lastError);
@@ -129,7 +149,11 @@ export async function runFanvueSyncNow(): Promise<RunFanvueSyncResult[] | null> 
       }
     }
     s.status.connectionsSynced = synced;
+    s.status.creatorsFailed = creatorsFailed;
     s.status.lastOk = s.status.lastError === null;
+    if (period === "month") {
+      s.nextFullSyncAt = Date.now() + (s.status.lastOk ? FULL_SYNC_EVERY_MS : FULL_SYNC_RETRY_MS);
+    }
     return results;
   } catch (err) {
     s.status.lastOk = false;
